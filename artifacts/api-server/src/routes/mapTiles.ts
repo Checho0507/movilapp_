@@ -9,12 +9,20 @@ router.get("/:z/:x/:y.png", async (req, res) => {
     return;
   }
 
-  const upstream = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+  const zoom = Number(z);
+  const tileX = Number(x);
+  const tileY = Number(y);
+  const tileCount = 2 ** zoom;
+  if (zoom > 19 || tileX >= tileCount || tileY >= tileCount) {
+    res.status(400).json({ error: "Map tile coordinates are out of range" });
+    return;
+  }
+
   let response: Response;
   try {
-    response = await fetch(upstream, {
-      headers: { "User-Agent": "MovilApp/1.0 map tiles" },
-    });
+    response = await fetch(
+      `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${tileY}/${tileX}`,
+    );
   } catch (error) {
     console.error("Map tile upstream request failed", { z, x, y, error });
     res.status(502).json({ error: "Map tile upstream unavailable" });
@@ -26,7 +34,7 @@ router.get("/:z/:x/:y.png", async (req, res) => {
     return;
   }
 
-  res.setHeader("Content-Type", response.headers.get("content-type") ?? "image/png");
+  res.setHeader("Content-Type", response.headers.get("content-type") ?? "image/jpeg");
   res.setHeader("Cache-Control", "public, max-age=86400");
   res.send(Buffer.from(await response.arrayBuffer()));
 });

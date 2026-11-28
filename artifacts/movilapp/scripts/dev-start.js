@@ -21,7 +21,7 @@ const host = getLanHost();
 const env = {
   ...process.env,
   EXPO_PUBLIC_DOMAIN: host,
-  EXPO_PUBLIC_API_BASE_URL: `http://${host}:3000`,
+  EXPO_PUBLIC_API_BASE_URL: `http://${host}:8080`,
   REACT_NATIVE_PACKAGER_HOSTNAME: host,
 };
 

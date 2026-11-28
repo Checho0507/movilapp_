@@ -1,6 +1,13 @@
-import { pgTable, text, serial, timestamp, integer, numeric, boolean } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, timestamp, integer, numeric, boolean, jsonb } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
+
+export type TripStop = {
+  lat: number;
+  lng: number;
+  address: string;
+};
 
 export const tripsTable = pgTable("trips", {
   id: serial("id").primaryKey(),
@@ -14,6 +21,7 @@ export const tripsTable = pgTable("trips", {
   destinationLng: numeric("destination_lng"),
   destinationAddress: text("destination_address"),
   destinationPending: boolean("destination_pending").notNull().default(false),
+  stops: jsonb("stops").$type<TripStop[]>().notNull().default(sql`'[]'::jsonb`),
   vehicleType: text("vehicle_type").notNull().default("taxi"),
   /** Economical fare suggested by the backend; null until a destination exists. */
   estimatedPrice: numeric("estimated_price"),

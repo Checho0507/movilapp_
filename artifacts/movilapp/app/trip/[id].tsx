@@ -5,7 +5,7 @@ import {
   Modal, ScrollView, Linking,
 } from 'react-native';
 import { Image } from 'react-native';
-import { MapView, Marker, Polyline, UrlTile } from '@/lib/maps';
+import { MapView, Marker, Polyline } from '@/lib/maps';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, router } from 'expo-router';
 import { Feather } from '@expo/vector-icons';
@@ -20,11 +20,10 @@ import { useAuth } from '@/context/AuthContext';
 import { useSocket } from '@/context/SocketContext';
 import colors from '@/constants/colors';
 
-import { getApiUrl, getMapTileUrl } from '@/lib/api-config';
-import { fetchDrivingRoute } from '@/lib/routing';
+import { getApiUrl } from '@/lib/api-config';
+import { fetchDrivingRouteDetails } from '@/lib/routing';
 
 const BASE_URL = getApiUrl();
-const MAP_TILE_URL = getMapTileUrl();
 const STATUS_LABELS: Record<string, string> = {
   pending: 'Buscando conductor...',
   accepted: 'Conductor asignado — en camino',
@@ -207,12 +206,17 @@ export default function TripScreen() {
 
   // Local state
   const [trip, setTrip] = useState<any>(null);
+  const liveTripRef = useRef<any>(null);
+  liveTripRef.current = trip;
   const [messages, setMessages] = useState<any[]>([]);
   const [showChat, setShowChat] = useState(false);
   const [msgText, setMsgText] = useState('');
   const [msgAttachments, setMsgAttachments] = useState<{ name: string; mimeType: string; size: number; data: string }[]>([]);
   const [unread, setUnread] = useState(0);
   const [routeCoords, setRouteCoords] = useState<{ latitude: number; longitude: number }[]>([]);
+  const [driverRouteCoords, setDriverRouteCoords] = useState<{ latitude: number; longitude: number }[]>([]);
+  const [routeEtaSeconds, setRouteEtaSeconds] = useState<number | null>(null);
+  const passedStopsCount = useRef(0);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [showQualityState, setShowQualityState] = useState(false);
   const [qualityPhrase, setQualityPhrase] = useState(getRandomQualityPhrase());
@@ -250,6 +254,10 @@ export default function TripScreen() {
   useEffect(() => {
     joinTrip(tripId);
     return () => leaveTrip(tripId);
+  }, [tripId]);
+
+  useEffect(() => {
+    passedStopsCount.current = 0;
   }, [tripId]);
 
   // Driver: watch GPS, update local state AND push to server so passenger sees movement
@@ -292,24 +300,20 @@ export default function TripScreen() {
     return () => clearInterval(iv);
   }, [trip?.status, trip?.driverAcceptedAt]);
 
-  // Passengers get the complete driving route; drivers navigate with Waze.
+  // Show the recommended passenger route through every stop; drivers navigate with Waze.
   useEffect(() => {
     if (!trip) return;
     const origin = { lat: Number(trip.originLat), lng: Number(trip.originLng) };
-    const destination = {
-      lat: Number(trip.destinationLat),
-      lng: Number(trip.destinationLng),
-    };
-    if (
-      isDriver ||
-      trip.destinationLat == null ||
-      trip.destinationLng == null ||
-      !Number.isFinite(origin.lat) ||
-      !Number.isFinite(origin.lng) ||
-      !Number.isFinite(destination.lat) ||
-      !Number.isFinite(destination.lng) ||
-      (origin.lat === destination.lat && origin.lng === destination.lng)
-    ) {
+    const stops = Array.isArray(trip.stops) ? trip.stops : [];
+    const destination = trip.destinationPending || trip.destinationLat == null || trip.destinationLng == null
+      ? null
+      : { lat: Number(trip.destinationLat), lng: Number(trip.destinationLng) };
+    const waypoints = [
+      origin,
+      ...stops.map((stop: any) => ({ lat: Number(stop.lat), lng: Number(stop.lng) })),
+      ...(destination && (origin.lat !== destination.lat || origin.lng !== destination.lng) ? [destination] : []),
+    ];
+    if (isDriver || waypoints.length < 2 || waypoints.some(point => !Number.isFinite(point.lat) || !Number.isFinite(point.lng))) {
       setRouteCoords([]);
       return;
     }
@@ -317,8 +321,8 @@ export default function TripScreen() {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10_000);
     setRouteCoords([]);
-    fetchDrivingRoute(origin, destination, controller.signal)
-      .then(setRouteCoords)
+    fetchDrivingRouteDetails(waypoints, controller.signal)
+      .then(route => setRouteCoords(route.coordinates))
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
           console.warn('Could not load trip route:', error);
@@ -338,7 +342,100 @@ export default function TripScreen() {
     trip?.originLng,
     trip?.destinationLat,
     trip?.destinationLng,
+    trip?.destinationPending,
+    trip?.stops,
   ]);
+
+  // Recalculate the current leg on an interval while reading the latest socket location.
+  useEffect(() => {
+    if (isDriver || !trip || !['accepted', 'driver_arriving', 'in_progress'].includes(trip.status)) {
+      setDriverRouteCoords([]);
+      setRouteEtaSeconds(null);
+      return;
+    }
+
+    let activeController: AbortController | null = null;
+    const updateRoute = () => {
+      const currentTrip = liveTripRef.current;
+      if (!currentTrip) return;
+      const currentLat = currentTrip.driver?.currentLat;
+      const currentLng = currentTrip.driver?.currentLng;
+      if (currentLat == null || currentLng == null) {
+        setDriverRouteCoords([]);
+        setRouteEtaSeconds(null);
+        return;
+      }
+      const current = {
+        lat: Number(currentLat),
+        lng: Number(currentLng),
+      };
+      if (
+        !Number.isFinite(current.lat) || current.lat < -90 || current.lat > 90 ||
+        !Number.isFinite(current.lng) || current.lng < -180 || current.lng > 180
+      ) {
+        setDriverRouteCoords([]);
+        setRouteEtaSeconds(null);
+        return;
+      }
+
+      const stops = Array.isArray(currentTrip.stops) ? currentTrip.stops : [];
+      const isApproachingPickup = currentTrip.status === 'accepted' || currentTrip.status === 'driver_arriving';
+      const destination = currentTrip.destinationPending || currentTrip.destinationLat == null || currentTrip.destinationLng == null
+        ? null
+        : { lat: Number(currentTrip.destinationLat), lng: Number(currentTrip.destinationLng) };
+      if (!isApproachingPickup) {
+        while (passedStopsCount.current < stops.length) {
+          const nextStop = stops[passedStopsCount.current];
+          const latDistance = (Number(nextStop.lat) - current.lat) * 111.32;
+          const lngDistance = (Number(nextStop.lng) - current.lng) * 111.32 * Math.cos(current.lat * Math.PI / 180);
+          if (Math.hypot(latDistance, lngDistance) > 0.12) break;
+          passedStopsCount.current += 1;
+        }
+      }
+
+      const waypoints = isApproachingPickup
+        ? [current, { lat: Number(currentTrip.originLat), lng: Number(currentTrip.originLng) }]
+        : [
+            current,
+            ...stops.slice(passedStopsCount.current).map((stop: any) => ({ lat: Number(stop.lat), lng: Number(stop.lng) })),
+            ...(destination ? [destination] : []),
+          ];
+      if (
+        waypoints.length < 2 ||
+        waypoints.some(point => !Number.isFinite(point.lat) || !Number.isFinite(point.lng)) ||
+        waypoints.every(point => point.lat === waypoints[0].lat && point.lng === waypoints[0].lng)
+      ) {
+        setDriverRouteCoords([]);
+        setRouteEtaSeconds(null);
+        return;
+      }
+
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const timeout = setTimeout(() => controller.abort(), 10_000);
+      fetchDrivingRouteDetails(waypoints, controller.signal)
+        .then(route => {
+          setDriverRouteCoords(route.coordinates);
+          setRouteEtaSeconds(route.durationSeconds);
+        })
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted) {
+            console.warn('Could not update live driver route:', error);
+            setDriverRouteCoords([]);
+            setRouteEtaSeconds(null);
+          }
+        })
+        .finally(() => clearTimeout(timeout));
+    };
+
+    updateRoute();
+    const interval = setInterval(updateRoute, 12_000);
+    return () => {
+      clearInterval(interval);
+      activeController?.abort();
+    };
+  }, [isDriver, trip?.id, trip?.status]);
 
   // Show rating when trip completes (passenger)
   useEffect(() => {
@@ -526,25 +623,37 @@ export default function TripScreen() {
     );
   }
 
-  const driverLat = trip.driver?.currentLat ?? trip.originLat;
-  const driverLng = trip.driver?.currentLng ?? trip.originLng;
+  const driverLat = trip.driver?.currentLat;
+  const driverLng = trip.driver?.currentLng;
+  const hasDriverLocation = driverLat != null && driverLng != null &&
+    Number.isFinite(Number(driverLat)) && Number(driverLat) >= -90 && Number(driverLat) <= 90 &&
+    Number.isFinite(Number(driverLng)) && Number(driverLng) >= -180 && Number(driverLng) <= 180;
 
   const sameOriginDest = (trip.originLat != null && trip.destinationLat != null) &&
     (Number(trip.originLat) === Number(trip.destinationLat) && Number(trip.originLng) === Number(trip.destinationLng));
   const hasDestination = trip.destinationLat != null && trip.destinationLng != null && !sameOriginDest;
-  const mapRegion = hasDestination
-      ? {
-        latitude: (trip.originLat + trip.destinationLat) / 2,
-        longitude: (trip.originLng + trip.destinationLng) / 2,
-        latitudeDelta: Math.abs(trip.originLat - trip.destinationLat) * 2.8 + 0.04,
-        longitudeDelta: Math.abs(trip.originLng - trip.destinationLng) * 2.8 + 0.04,
-      }
-      : {
-        latitude: trip.originLat,
-        longitude: trip.originLng,
-        latitudeDelta: 0.02,
-        longitudeDelta: 0.02,
-      };
+  const showDestination = isDriver
+    ? !trip.destinationPending && !sameOriginDest && Boolean(trip.destinationAddress && trip.destinationAddress !== trip.originAddress)
+    : trip.destinationPending || sameOriginDest || Boolean(trip.destinationAddress && trip.destinationAddress !== trip.originAddress);
+  const tripStops: Array<{ lat: number; lng: number; address: string }> = Array.isArray(trip.stops) ? trip.stops : [];
+  const mapPoints = [
+    { lat: Number(trip.originLat), lng: Number(trip.originLng) },
+    ...tripStops.map(stop => ({ lat: Number(stop.lat), lng: Number(stop.lng) })),
+    ...(hasDestination ? [{ lat: Number(trip.destinationLat), lng: Number(trip.destinationLng) }] : []),
+    ...(hasDriverLocation ? [{ lat: Number(driverLat), lng: Number(driverLng) }] : []),
+  ];
+  const latitudes = mapPoints.map(point => point.lat);
+  const longitudes = mapPoints.map(point => point.lng);
+  const minLat = Math.min(...latitudes);
+  const maxLat = Math.max(...latitudes);
+  const minLng = Math.min(...longitudes);
+  const maxLng = Math.max(...longitudes);
+  const mapRegion = {
+    latitude: (minLat + maxLat) / 2,
+    longitude: (minLng + maxLng) / 2,
+    latitudeDelta: Math.max((maxLat - minLat) * 1.8, 0.02),
+    longitudeDelta: Math.max((maxLng - minLng) * 1.8, 0.02),
+  };
 
   const isDone = trip.status === 'completed' || trip.status === 'cancelled';
 
@@ -567,43 +676,50 @@ export default function TripScreen() {
       {!isDriver && <MapView
         ref={mapRef}
         style={StyleSheet.absoluteFill}
-        mapType="standard"
         initialRegion={mapRegion}
         region={mapRegion}
       >
-        <UrlTile
-          urlTemplate={MAP_TILE_URL}
-          maximumZ={19}
-          tileSize={256}
-          zIndex={1}
-        />
         <Marker coordinate={{ latitude: trip.originLat, longitude: trip.originLng }} title="Origen">
-          <View style={[styles.markerPin, { backgroundColor: colors.light.primary }]} />
+          <View style={styles.originPin}><View style={styles.markerPinCenter} /></View>
         </Marker>
         {hasDestination && (
           <Marker coordinate={{ latitude: trip.destinationLat, longitude: trip.destinationLng }} title="Destino">
-            <View style={[styles.markerPin, { backgroundColor: colors.light.destructive }]} />
+            <View style={styles.destinationPin}><View style={styles.markerPinCenter} /></View>
           </Marker>
         )}
-        {trip.driver && (
-          <Marker coordinate={{ latitude: driverLat, longitude: driverLng }} title={trip.driver.name}>
+        {tripStops.map((stop, index) => (
+          <Marker
+            key={`trip-stop-${index}`}
+            coordinate={{ latitude: stop.lat, longitude: stop.lng }}
+            title={`Parada ${index + 1}: ${stop.address}`}
+          >
+            <View style={styles.stopPin}>
+              <Text style={styles.stopPinText}>{index + 1}</Text>
+            </View>
+          </Marker>
+        ))}
+        {trip.driver && hasDriverLocation && (
+          <Marker coordinate={{ latitude: Number(driverLat), longitude: Number(driverLng) }} title={trip.driver.name}>
             <View style={styles.taxiMarker}>
-              <Text style={{ fontSize: 20 }}>🚕</Text>
+              <Text style={styles.taxiEmoji}>🚕</Text>
             </View>
           </Marker>
         )}
-        {/* Route when in progress */}
+        {/* Recommended route through the selected stops and destination */}
         {routeCoords.length > 1 && (
-          <Polyline coordinates={routeCoords} strokeColor={colors.light.primary} strokeWidth={4} />
+          <Polyline coordinates={routeCoords} strokeColor="#2563EB" strokeWidth={4} />
         )}
-        {routeCoords.length < 2 && hasDestination && (
+        {driverRouteCoords.length > 1 && ['accepted', 'driver_arriving', 'in_progress'].includes(trip.status) && (
+          <Polyline coordinates={driverRouteCoords} strokeColor={colors.light.primary} strokeWidth={5} />
+        )}
+        {routeCoords.length < 2 && tripStops.length === 0 && hasDestination && (
           <Polyline
             coordinates={[
               { latitude: trip.originLat, longitude: trip.originLng },
               { latitude: trip.destinationLat, longitude: trip.destinationLng },
             ]}
-            strokeColor={colors.light.border}
-            strokeWidth={2}
+            strokeColor="#94A3B8"
+            strokeWidth={3}
             lineDashPattern={[8, 5]}
           />
         )}
@@ -712,13 +828,23 @@ export default function TripScreen() {
             {/* Price + route */}
             <View style={styles.tripInfo}>
               <View style={styles.priceRow}>
-                <Text style={styles.priceValue}>${Number(trip.finalPrice ?? trip.estimatedPrice).toLocaleString('es-CO')}</Text>
-                {!trip.finalPrice && <Text style={styles.priceEstLabel}> estimado</Text>}
+                {trip.finalPrice != null || trip.estimatedPrice != null ? (
+                  <>
+                    <Text style={styles.priceValue}>${Number(trip.finalPrice ?? trip.estimatedPrice).toLocaleString('es-CO')}</Text>
+                    {trip.finalPrice == null && <Text style={styles.priceEstLabel}> estimado</Text>}
+                  </>
+                ) : <Text style={styles.priceEstLabel}>Sin tarifa</Text>}
                 <Text style={styles.payMethod}>· {PAYMENT_LABELS[trip.paymentMethod] ?? trip.paymentMethod}</Text>
               </View>
               <View style={styles.routeBlock}>
                 <View style={styles.routeRow}><Feather name="circle" size={9} color={colors.light.primary} /><Text style={styles.routeText} numberOfLines={1}>{trip.originAddress}</Text></View>
-                {(trip.destinationPending || sameOriginDest || (trip.destinationAddress && !(trip.destinationAddress === trip.originAddress))) && (
+                {tripStops.map((stop, index) => (
+                  <View key={`route-stop-${index}`} style={styles.routeRow}>
+                    <View style={styles.stopNumberBadge}><Text style={styles.stopNumberText}>{index + 1}</Text></View>
+                    <Text style={styles.routeText} numberOfLines={1}>{stop.address}</Text>
+                  </View>
+                ))}
+                {showDestination && (
                   <View style={styles.routeRow}>
                     <Feather name="map-pin" size={9} color={colors.light.destructive} />
                     <Text style={styles.routeText} numberOfLines={1}>
@@ -727,6 +853,15 @@ export default function TripScreen() {
                   </View>
                 )}
                 </View>
+              {routeEtaSeconds != null && (
+                <View style={styles.etaRow}>
+                  <Feather name="clock" size={14} color={colors.light.primary} />
+                  <Text style={styles.etaText}>
+                    {trip.status === 'in_progress' ? 'Tiempo estimado restante' : 'El taxi llega en'}{' '}
+                    {routeEtaSeconds < 60 ? 'menos de 1 min' : `${Math.ceil(routeEtaSeconds / 60)} min aprox.`}
+                  </Text>
+                </View>
+              )}
 
               {/* Passenger code (for passenger, shown while driver hasn't started trip) */}
               {!isDriver && ['accepted', 'driver_arriving'].includes(trip.status) && (
@@ -980,8 +1115,13 @@ const styles = StyleSheet.create({
   loadRetryText: { color: colors.light.primaryForeground, fontFamily: 'Inter_700Bold' },
   loadHomeButton: { minHeight: 44, paddingHorizontal: 16, alignItems: 'center', justifyContent: 'center' },
   loadHomeText: { color: colors.light.mutedForeground, fontFamily: 'Inter_600SemiBold' },
-  markerPin: { width: 14, height: 14, borderRadius: 7, borderWidth: 2, borderColor: '#fff' },
-  taxiMarker: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
+  originPin: { width: 28, height: 28, borderRadius: 14, backgroundColor: '#16A36A', borderWidth: 3, borderColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#0F172A', shadowOpacity: 0.25, shadowRadius: 5, shadowOffset: { width: 0, height: 2 }, elevation: 4 },
+  destinationPin: { width: 28, height: 28, borderRadius: 14, backgroundColor: '#E5484D', borderWidth: 3, borderColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#0F172A', shadowOpacity: 0.25, shadowRadius: 5, shadowOffset: { width: 0, height: 2 }, elevation: 4 },
+  markerPinCenter: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#fff' },
+  stopPin: { width: 27, height: 27, borderRadius: 14, backgroundColor: '#FFB800', borderWidth: 2, borderColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#0F172A', shadowOpacity: 0.24, shadowRadius: 4, shadowOffset: { width: 0, height: 2 }, elevation: 4 },
+  stopPinText: { color: colors.light.primaryForeground, fontSize: 12, fontFamily: 'Inter_700Bold' },
+  taxiMarker: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#fff', borderWidth: 2, borderColor: colors.light.primary, alignItems: 'center', justifyContent: 'center', shadowColor: '#0F172A', shadowOpacity: 0.28, shadowRadius: 5, shadowOffset: { width: 0, height: 2 }, elevation: 5 },
+  taxiEmoji: { fontSize: 19 },
   // Header
   header: { position: 'absolute', left: 16, right: 16, flexDirection: 'row', alignItems: 'center', gap: 10 },
   backBtn: {
@@ -1030,6 +1170,10 @@ const styles = StyleSheet.create({
   routeBlock: { gap: 6 },
   routeRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   routeText: { flex: 1, fontSize: 13, color: colors.light.foreground, fontFamily: 'Inter_400Regular' },
+  stopNumberBadge: { width: 16, height: 16, borderRadius: 8, backgroundColor: colors.light.primary, alignItems: 'center', justifyContent: 'center' },
+  stopNumberText: { color: colors.light.primaryForeground, fontSize: 10, fontFamily: 'Inter_700Bold' },
+  etaRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  etaText: { flex: 1, fontSize: 12, color: colors.light.primary, fontFamily: 'Inter_600SemiBold' },
   // Passenger code card
   codeCard: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',

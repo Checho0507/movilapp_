@@ -4,7 +4,7 @@ import {
   Platform, Alert, Animated, Vibration, Image, TextInput, ScrollView, Keyboard,
   KeyboardAvoidingView,
 } from 'react-native';
-import { MapView, Marker, Polyline, UrlTile } from '@/lib/maps';
+import { MapView, Marker, Polyline } from '@/lib/maps';
 import type { Region } from '@/lib/maps';
 import * as Location from 'expo-location';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -14,16 +14,18 @@ import { router } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Speech from 'expo-speech';
 import { useCreateTrip, useUpdateDriverStatus, useUpdateDriverLocation, useUpdateTripStatus } from '@workspace/api-client-react';
+import type { TripInput } from '@workspace/api-client-react';
 import { useAuth } from '@/context/AuthContext';
 import { useSocket } from '@/context/SocketContext';
 import colors from '@/constants/colors';
-import { getApiUrl, getMapTileUrl } from '@/lib/api-config';
-import { fetchDrivingRoute, type RoutePoint } from '@/lib/routing';
+import { getApiUrl } from '@/lib/api-config';
+import { fetchDrivingRouteDetails, type RoutePoint } from '@/lib/routing';
 import { KeyboardAwareScrollViewCompat } from '@/components/KeyboardAwareScrollViewCompat';
 
 const BOGOTA: Region = { latitude: 4.711, longitude: -74.0721, latitudeDelta: 0.06, longitudeDelta: 0.06 };
 const DRIVER_ACCEPT_RADIUS_KM = 1;
-const MAP_TILE_URL = getMapTileUrl();
+const SELECTION_MAP_DELTA = 0.0025;
+const MAP_MARKER_VERTICAL_OFFSET = 2.2;
 const PAYMENT_OPTIONS = [
   { key: 'cash', label: 'Efectivo' },
   { key: 'transfer', label: 'Transferencia' },
@@ -82,10 +84,25 @@ function getPaymentInfo(method?: string) {
   return { kind: 'cash' as const, label: 'Efectivo' };
 }
 
-type Step = 'idle' | 'selectOrigin' | 'selectDest' | 'confirm' | 'searching' | 'no_drivers';
+type Step = 'idle' | 'selectOrigin' | 'selectDest' | 'selectStop' | 'confirm' | 'searching' | 'no_drivers';
 type Pin = { lat: number; lng: number; address: string };
 
 type SearchResult = { lat: number; lng: number; address: string };
+
+function regionWithMarkerAboveCenter(
+  latitude: number,
+  longitude: number,
+  latitudeDelta: number,
+  longitudeDelta = latitudeDelta,
+  verticalOffset = MAP_MARKER_VERTICAL_OFFSET,
+): Region {
+  return {
+    latitude: latitude - latitudeDelta * verticalOffset,
+    longitude,
+    latitudeDelta,
+    longitudeDelta,
+  };
+}
 
 const NOMINATIM = 'https://nominatim.openstreetmap.org';
 const NOMINATIM_TIMEOUT_MS = 6000;
@@ -96,14 +113,16 @@ const geocodeCache = new Map<string, SearchResult[]>();
 function normalizeAddress(raw: string): string {
   let s = ' ' + raw.trim() + ' ';
   const subs: [RegExp, string][] = [
-    [/\s(cra|cr|kra|kr|carr|carrea)\.? (?=[\s\d#])/gi, ' Carrera '],
-    [/\s(cll|cl|cle)\.? (?=[\s\d#])/gi, ' Calle '],
-    [/\s(av|avda)\.? (?=[\s\d#])/gi, ' Avenida '],
-    [/\s(dg|diag)\.? (?=[\s\d#])/gi, ' Diagonal '],
-    [/\s(tv|transv|trans)\.? (?=[\s\d#])/gi, ' Transversal '],
-    [/\s(no|nro|num)\.? (?=[\s\d#])/gi, ' # '],
+    [/\s(cra|cr|kra|kr|k|carr|car|carrea)\.?\s+(?=[\s\d#])/gi, ' Carrera '],
+    [/\s(cll|cl|cle|c)\.?\s+(?=[\s\d#])/gi, ' Calle '],
+    [/\s(av|avda)\.?\s+(?=[\s\d#])/gi, ' Avenida '],
+    [/\s(dg|diag)\.?\s+(?=[\s\d#])/gi, ' Diagonal '],
+    [/\s(tv|transv|trans)\.?\s+(?=[\s\d#])/gi, ' Transversal '],
+    [/\s(no|nro|num)\.?\s+(?=[\s\d#])/gi, ' # '],
   ];
   for (const [re, rep] of subs) s = s.replace(re, rep);
+  s = s.replace(/(\d+)\s+([a-z])(?=\s*(?:bis\b)?\s*#)/gi, '$1$2');
+  s = s.replace(/#\s*(\d+)\s+([a-z])\s*(?:[-–]\s*)?(\d+)/gi, '# $1$2-$3');
   s = s.replace(/(Carrera|Calle|Avenida|Diagonal|Transversal)\s+(\d+[a-zA-Z]{0,2})\s+(\d+)\s+(\d+)/gi, '$1 $2 # $3-$4');
   s = s.replace(/#\s*(\d+[a-zA-Z]?)\s*[-–]?\s*(\d+)/g, '# $1-$2');
   s = s.replace(/#\s*(\d+[a-zA-Z]?)\s+(\d+)/g, '# $1-$2');
@@ -366,26 +385,64 @@ async function searchAddress(
   return [];
 }
 
-// Reverse geocode: returns short address plus the detected city/municipality
+// Reverse geocode the GPS point to the closest available street address and city.
 async function reverseGeocodeFull(lat: number, lng: number): Promise<{ address: string; city: string | null }> {
+  let nativeAddress: { address: string; city: string | null } | null = null;
+  try {
+    const [result] = await Location.reverseGeocodeAsync({ latitude: lat, longitude: lng });
+    if (result) {
+      const city = normalizeCityName(result.city ?? result.subregion ?? result.region ?? null);
+      const road = result.street ?? null;
+      const streetNumber = result.streetNumber ?? null;
+      const nearby = [result.name, result.district, result.subregion, result.city]
+        .filter(Boolean)
+        .join(', ');
+      if (road && streetNumber) {
+        return {
+          address: formatExactPlateAddress(`${road} # ${streetNumber.replace(/^#\s*/, '')}`, city, nearby),
+          city,
+        };
+      }
+      if (road) {
+        nativeAddress = {
+          address: formatAddressWithNeighborhood(nearby, [road, city].filter(Boolean).join(', ')),
+          city,
+        };
+      }
+    }
+  } catch (error) {
+    console.warn('Native reverse geocoding is unavailable:', error);
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), NOMINATIM_TIMEOUT_MS);
   try {
     const res = await fetch(
-      `${NOMINATIM}/reverse?lat=${lat}&lon=${lng}&format=json&accept-language=es`,
-      { headers: UA },
+      `${NOMINATIM}/reverse?lat=${lat}&lon=${lng}&format=json&addressdetails=1&zoom=18&accept-language=es`,
+      { headers: UA, signal: controller.signal },
     );
+    if (!res.ok) throw new Error(`Reverse geocoding failed (${res.status})`);
     const data = await res.json();
     const a = data.address ?? {};
     const displayName = (data.display_name as string) ?? '';
     const city = normalizeCityName(
       a.city ?? a.town ?? a.municipality ?? a.village ?? null,
     );
+    const road = a.road ?? a.pedestrian ?? a.residential ?? a.footway ?? null;
+    const houseNumber = a.house_number as string | undefined;
 
-    if (data.display_name) {
-      const parts = displayName.split(',');
-      return { address: parts.slice(0, 3).join(',').trim(), city };
-    }
-  } catch { /* ignore */ }
-  return { address: `${lat.toFixed(5)}, ${lng.toFixed(5)}`, city: null };
+    if (!displayName && !road) throw new Error('No address found for the current location');
+    const address = road && houseNumber
+      ? formatExactPlateAddress(`${road} # ${houseNumber}`, city, displayName)
+      : formatAddressWithNeighborhood(displayName, [road, city].filter(Boolean).join(', '));
+    if (road && houseNumber) return { address, city };
+    return nativeAddress ?? { address, city };
+  } catch (error) {
+    if (nativeAddress) return nativeAddress;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function haversine(lat1: number, lng1: number, lat2: number, lng2: number): number {
@@ -395,25 +452,6 @@ function haversine(lat1: number, lng1: number, lat2: number, lng2: number): numb
   const a = Math.sin(dLat / 2) ** 2 +
     Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-function buildNearbyTaxis(center: { lat: number; lng: number } | null, count = 5) {
-  if (!center) return [];
-  const factories = [
-    { lat: 0.0032, lng: -0.0041 }, { lat: -0.0038, lng: 0.0045 }, { lat: 0.0054, lng: 0.0032 },
-    { lat: -0.0061, lng: -0.0039 }, { lat: 0.0016, lng: 0.0055 }, { lat: -0.0053, lng: 0.0026 },
-  ];
-  return Array.from({ length: count }, (_, index) => {
-    const offset = factories[index % factories.length];
-    const jitterLat = offset.lat + ((index % 2 === 0 ? 1 : -1) * (index + 1) * 0.0008);
-    const jitterLng = offset.lng + ((index % 3 === 0 ? 1 : -1) * (index + 2) * 0.0006);
-    return {
-      id: `taxi-${index}`,
-      lat: center.lat + jitterLat,
-      lng: center.lng + jitterLng,
-      angle: (index * 32) % 360,
-    };
-  });
 }
 
 function numberToWords(value: number): string {
@@ -483,6 +521,7 @@ function PassengerHome() {
   const [region, setRegion] = useState<Region>(BOGOTA);
   const [origin, setOrigin] = useState<Pin | null>(null);
   const [dest, setDest] = useState<Pin | null>(null);
+  const [stops, setStops] = useState<Pin[]>([]);
   const [estimatedPrice, setEstimatedPrice] = useState(0);
   const [passengerOffer, setPassengerOffer] = useState('');
   const [distanceKm, setDistanceKm] = useState(0);
@@ -496,12 +535,16 @@ function PassengerHome() {
   const [userLoc, setUserLoc] = useState<{ lat: number; lng: number } | null>(null);
   const [userCity, setUserCity] = useState<string | null>(null);
   const [locationUnavailable, setLocationUnavailable] = useState(false);
-  const [nearbyTaxis, setNearbyTaxis] = useState<Array<{ id: string; lat: number; lng: number; angle: number }>>([]);
   const [routeCoords, setRouteCoords] = useState<RoutePoint[]>([]);
+  const [routeDurationSeconds, setRouteDurationSeconds] = useState<number | null>(null);
+  const [routeDistanceMeters, setRouteDistanceMeters] = useState<number | null>(null);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [pending, setPending] = useState<Pin | null>(null); // candidate awaiting confirmation
+  const [choosingCurrentOrigin, setChoosingCurrentOrigin] = useState(false);
+  const [isResolvingCurrentOrigin, setIsResolvingCurrentOrigin] = useState(false);
+  const [currentOriginError, setCurrentOriginError] = useState<string | null>(null);
   const searchReqId = useRef(0);
   const searchControllerRef = useRef<AbortController | null>(null);
   const selectSessionId = useRef(0);
@@ -545,11 +588,13 @@ function PassengerHome() {
       }
 
       if (!active) return;
+      const locationZoomDelta = 0.0025;
+      // The map extends behind the bottom sheet, so bias its center toward the visible area.
       const initialRegion: Region = {
-        latitude,
+        latitude: latitude - locationZoomDelta * 1.6,
         longitude,
-        latitudeDelta: 0.01,
-        longitudeDelta: 0.01,
+        latitudeDelta: locationZoomDelta,
+        longitudeDelta: locationZoomDelta,
       };
       setLocationUnavailable(false);
       setUserLoc({ lat: latitude, lng: longitude });
@@ -568,15 +613,9 @@ function PassengerHome() {
     };
   }, []);
 
-  useEffect(() => {
-    const focusPoint = pending ?? origin ?? (userLoc ? { lat: userLoc.lat, lng: userLoc.lng, address: 'Mi ubicación' } : null);
-    const center = focusPoint ? { lat: focusPoint.lat, lng: focusPoint.lng } : null;
-    setNearbyTaxis(buildNearbyTaxis(center, focusPoint ? 5 : 3));
-  }, [pending, origin, userLoc, step]);
-
   // Debounced address search while typing (guarded against stale responses)
   useEffect(() => {
-    if (step !== 'selectOrigin' && step !== 'selectDest') return;
+    if (step !== 'selectOrigin' && step !== 'selectDest' && step !== 'selectStop') return;
     if (pending) return; // a candidate was chosen; don't re-search until the user edits the text
     const trimmed = query.trim();
     if (trimmed.length < 2) { setResults([]); setIsSearching(false); return; }
@@ -608,7 +647,7 @@ function PassengerHome() {
     setPending({ lat: r.lat, lng: r.lng, address: r.address });
     setResults([]);
     setQuery(r.address);
-    const reg: Region = { latitude: r.lat, longitude: r.lng, latitudeDelta: 0.0025, longitudeDelta: 0.0025 };
+    const reg = regionWithMarkerAboveCenter(r.lat, r.lng, SELECTION_MAP_DELTA);
     setRegion(reg);
     mapRef.current?.animateToRegion(reg, 500);
   };
@@ -621,22 +660,35 @@ function PassengerHome() {
     if (
       step !== 'confirm' ||
       !origin ||
-      !dest ||
-      (origin.lat === dest.lat && origin.lng === dest.lng)
+      ((!dest || (origin.lat === dest.lat && origin.lng === dest.lng)) && stops.length === 0)
     ) {
       setRouteCoords([]);
+      setRouteDurationSeconds(null);
+      setRouteDistanceMeters(null);
       return;
     }
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10_000);
     setRouteCoords([]);
-    fetchDrivingRoute(origin, dest, controller.signal)
-      .then(setRouteCoords)
+    const sameOriginDest = !dest || (origin.lat === dest.lat && origin.lng === dest.lng);
+    const waypoints = [
+      { lat: origin.lat, lng: origin.lng },
+      ...stops.map(({ lat, lng }) => ({ lat, lng })),
+      ...(!sameOriginDest && dest ? [{ lat: dest.lat, lng: dest.lng }] : []),
+    ];
+    fetchDrivingRouteDetails(waypoints, controller.signal)
+      .then((route) => {
+        setRouteCoords(route.coordinates);
+        setRouteDurationSeconds(route.durationSeconds);
+        setRouteDistanceMeters(route.distanceMeters);
+      })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
           console.warn('Could not load route preview:', error);
           setRouteCoords([]);
+          setRouteDurationSeconds(null);
+          setRouteDistanceMeters(null);
         }
       })
       .finally(() => clearTimeout(timeout));
@@ -645,16 +697,28 @@ function PassengerHome() {
       clearTimeout(timeout);
       controller.abort();
     };
-  }, [step, origin, dest]);
+  }, [step, origin, dest, stops]);
 
-  // Estimate price when origin + dest are known
+  // Estimate fare across each leg so stops affect both distance and the recommended minimum.
   useEffect(() => {
-    if (!origin || !dest) return;
-    const km = haversine(origin.lat, origin.lng, dest.lat, dest.lng);
+    if (!origin) return;
+    const hasDestination = !!dest && (origin.lat !== dest.lat || origin.lng !== dest.lng);
+    const waypoints = [
+      origin,
+      ...stops,
+      ...(hasDestination ? [dest] : []),
+    ];
+    const km = waypoints.slice(1).reduce((total, point, index) => {
+      const previous = waypoints[index];
+      return total + haversine(previous.lat, previous.lng, point.lat, point.lng);
+    }, 0);
     setDistanceKm(km);
-    setEstimatedPrice(Math.max(5500, Math.round((4500 + km * 1800) * 0.8 / 1000) * 1000));
+    const stopSurcharge = stops.length <= 1 ? 0 : stops.length * 2000;
+    setEstimatedPrice(hasDestination
+      ? Math.max(5500, Math.ceil((4500 + km * 1800) * 0.8 / 1000) * 1000) + stopSurcharge
+      : 0);
     setPassengerOffer('');
-  }, [origin, dest]);
+  }, [origin, dest, stops]);
 
   // Listen for trip events while searching
   useEffect(() => {
@@ -680,47 +744,108 @@ function PassengerHome() {
     };
   }, [step, activeTripId, socket]);
 
-  const startSelectOrigin = () => {
-    // Enter origin selection mode and require the user to type the address.
-    // Do NOT auto-fill with GPS — the app still uses userLoc / userCity (from initial permissions)
-    // to scope searches but the input must be provided by the user.
-    selectSessionId.current += 1;
+  const startSelectOrigin = async () => {
+    const sessionId = ++selectSessionId.current;
     setQuery('');
     setResults([]);
     setPending(null);
+    setChoosingCurrentOrigin(true);
+    setIsResolvingCurrentOrigin(true);
+    setCurrentOriginError(null);
     setStep('selectOrigin');
+    if (userLoc) {
+      const locationRegion = regionWithMarkerAboveCenter(userLoc.lat, userLoc.lng, SELECTION_MAP_DELTA);
+      setRegion(locationRegion);
+      mapRef.current?.animateToRegion(locationRegion, 500);
+    }
+
+    try {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== 'granted') throw new Error('Location permission was not granted');
+      const position = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      if (sessionId !== selectSessionId.current) return;
+
+      const { latitude, longitude } = position.coords;
+      setUserLoc({ lat: latitude, lng: longitude });
+      const locationRegion = regionWithMarkerAboveCenter(latitude, longitude, SELECTION_MAP_DELTA);
+      setRegion(locationRegion);
+      mapRef.current?.animateToRegion(locationRegion, 500);
+
+      const { address } = await reverseGeocodeFull(latitude, longitude);
+      if (sessionId !== selectSessionId.current) return;
+      setPending({ lat: latitude, lng: longitude, address });
+      setIsResolvingCurrentOrigin(false);
+    } catch (error) {
+      if (sessionId !== selectSessionId.current) return;
+      console.warn('Could not resolve the current pickup location:', error);
+      setCurrentOriginError('No pudimos detectar la dirección de tu ubicación actual. Puedes seleccionar otro punto o cancelar.');
+      setIsResolvingCurrentOrigin(false);
+    }
   };
 
   const confirmOrigin = () => {
     if (!pending) return;
-    const originRegion: Region = {
-      latitude: pending.lat,
-      longitude: pending.lng,
-      latitudeDelta: 0.0025,
-      longitudeDelta: 0.0025,
-    };
+    const originRegion = regionWithMarkerAboveCenter(pending.lat, pending.lng, SELECTION_MAP_DELTA);
     setOrigin(pending);
+    setStops([]);
     setRegion(originRegion);
     mapRef.current?.animateToRegion(originRegion, 500);
     setPending(null);
     setQuery('');
     setResults([]);
+    setChoosingCurrentOrigin(false);
+    setCurrentOriginError(null);
     setStep('selectDest');
   };
 
   const confirmDest = () => {
     if (!pending) return;
     if (origin) {
-      const fittedRegion: Region = {
-        latitude: (origin.lat + pending.lat) / 2,
-        longitude: (origin.lng + pending.lng) / 2,
-        latitudeDelta: Math.max(Math.abs(origin.lat - pending.lat) * 1.8, 0.015),
-        longitudeDelta: Math.max(Math.abs(origin.lng - pending.lng) * 1.8, 0.015),
-      };
+      const fittedRegion = regionWithMarkerAboveCenter(
+        (origin.lat + pending.lat) / 2,
+        (origin.lng + pending.lng) / 2,
+        Math.max(Math.abs(origin.lat - pending.lat) * 4, 0.08),
+        Math.max(Math.abs(origin.lng - pending.lng) * 4, 0.08),
+        0.78,
+      );
       setRegion(fittedRegion);
       mapRef.current?.animateToRegion(fittedRegion, 500);
     }
     setDest(pending);
+    setPending(null);
+    setQuery('');
+    setResults([]);
+    setStep('confirm');
+  };
+
+  const startSelectStop = () => {
+    if (stops.length >= 5) return;
+    setQuery('');
+    setResults([]);
+    setPending(null);
+    setStep('selectStop');
+  };
+
+  const confirmStop = () => {
+    if (!pending || stops.length >= 5) return;
+    const updatedStops = [...stops, pending];
+    if (origin) {
+      const routePoints = [origin, ...updatedStops, ...(hasFixedDestination && dest ? [dest] : [])];
+      const latitudes = routePoints.map(point => point.lat);
+      const longitudes = routePoints.map(point => point.lng);
+      const latitudeDelta = Math.max((Math.max(...latitudes) - Math.min(...latitudes)) * 3, 0.15);
+      const longitudeDelta = Math.max((Math.max(...longitudes) - Math.min(...longitudes)) * 3, 0.15);
+      const routeRegion = regionWithMarkerAboveCenter(
+        (Math.min(...latitudes) + Math.max(...latitudes)) / 2,
+        (Math.min(...longitudes) + Math.max(...longitudes)) / 2,
+        latitudeDelta,
+        longitudeDelta,
+        0.92,
+      );
+      setRegion(routeRegion);
+      mapRef.current?.animateToRegion(routeRegion, 500);
+    }
+    setStops(updatedStops);
     setPending(null);
     setQuery('');
     setResults([]);
@@ -746,12 +871,13 @@ function PassengerHome() {
     if (!origin) return;
     setStep('searching');
 
-    const tripPayload: Record<string, any> = {
+    const tripPayload: TripInput = {
       originLat: origin.lat,
       originLng: origin.lng,
       originAddress: origin.address?.trim() || 'Ubicación de origen',
       vehicleType: 'taxi',
       paymentMethod: effectivePaymentMethod,
+      stops: stops.map(({ lat, lng, address }) => ({ lat, lng, address })),
     };
 
     try {
@@ -782,51 +908,11 @@ function PassengerHome() {
         tripPayload.destinationPending = true;
       }
 
-      for (const k of Object.keys(tripPayload)) {
-        const v = (tripPayload as any)[k];
-        if (v === null || v === undefined) {
-          delete (tripPayload as any)[k];
-          continue;
-        }
-        if (k.toLowerCase().endsWith('lat') || k.toLowerCase().endsWith('lng') || k.toLowerCase().includes('price') || k === 'estimatedPrice') {
-          (tripPayload as any)[k] = Number(v) || 0;
-        }
-      }
-
-      try {
-        console.log('createTrip payload:', JSON.stringify(tripPayload));
-      } catch (e) { console.log('createTrip payload (unserializable)', e); }
-      console.log('API base URL:', getApiUrl());
-
-      const trip = await createTrip.mutateAsync({ data: tripPayload as any });
+      const trip = await createTrip.mutateAsync({ data: tripPayload });
       setActiveTripId(trip.id);
       joinTrip(trip.id);
     } catch (err: any) {
       console.error('createTrip error:', err);
-
-      const msg = err?.data?.error ?? err?.message ?? (typeof err === 'string' ? err : null);
-      if (msg && typeof msg === 'string' && msg.toLowerCase().includes('network request failed')) {
-        try {
-          const base = getApiUrl();
-          console.log('Retrying createTrip with direct fetch to', `${base}/trips`);
-          const token = await AsyncStorage.getItem('auth_token');
-          const res = await fetch(`${base}/trips`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: token ? 'Bearer ' + token : '', },
-            body: JSON.stringify(tripPayload),
-          });
-          const text = await res.text();
-          console.log('Direct fetch response status:', res.status, 'body:', text);
-          if (!res.ok) throw new Error(`Direct fetch failed: ${res.status} ${text}`);
-          const json = JSON.parse(text || '{}');
-          setActiveTripId(json.id);
-          joinTrip(json.id);
-          return;
-        } catch (e2: any) {
-          console.error('Direct fetch createTrip error:', e2);
-        }
-      }
-
       setStep('confirm');
       const fallbackMsg = err?.data?.error ?? err?.message ?? (typeof err === 'string' ? err : 'No se pudo solicitar el taxi.');
       Alert.alert('Error', fallbackMsg);
@@ -854,14 +940,21 @@ function PassengerHome() {
     selectSessionId.current++; // discard any in-flight GPS/geocode result
     setOrigin(null);
     setDest(null);
+    setStops([]);
     setPending(null);
     setQuery('');
     setResults([]);
+    setChoosingCurrentOrigin(false);
+    setIsResolvingCurrentOrigin(false);
+    setCurrentOriginError(null);
     setStep('idle');
   };
 
-  const isSelectingMode = step === 'selectOrigin' || step === 'selectDest';
+  const isSelectingMode = step === 'selectOrigin' || step === 'selectDest' || step === 'selectStop';
   const pinColor = step === 'selectOrigin' ? colors.light.primary : colors.light.destructive;
+  const hasFixedDestination = Boolean(
+    origin && dest && (origin.lat !== dest.lat || origin.lng !== dest.lng),
+  );
 
   return (
     <View style={styles.root}>
@@ -869,7 +962,6 @@ function PassengerHome() {
       <MapView
         ref={mapRef}
         style={StyleSheet.absoluteFill}
-        mapType="standard"
         region={region}
         onRegionChangeComplete={handleRegionChange}
         showsUserLocation
@@ -879,53 +971,61 @@ function PassengerHome() {
         pitchEnabled={false}
         rotateEnabled={false}
       >
-        <UrlTile
-          urlTemplate={MAP_TILE_URL}
-          maximumZ={19}
-          tileSize={256}
-          zIndex={1}
-        />
-        {step === 'confirm' && origin && dest && routeCoords.length > 1 && (
+        {step === 'confirm' && origin && routeCoords.length > 1 && (
           <Polyline
             coordinates={routeCoords}
             strokeColor={colors.light.primary}
             strokeWidth={4}
           />
         )}
-        {step === 'confirm' && origin && dest && routeCoords.length < 2 &&
-          (origin.lat !== dest.lat || origin.lng !== dest.lng) && (
+        {step === 'confirm' && origin && routeCoords.length < 2 &&
+            (stops.length > 0 || hasFixedDestination) && (
             <Polyline
               coordinates={[
                 { latitude: origin.lat, longitude: origin.lng },
-                { latitude: dest.lat, longitude: dest.lng },
+                ...stops.map(stop => ({ latitude: stop.lat, longitude: stop.lng })),
+                  ...(hasFixedDestination && dest
+                  ? [{ latitude: dest.lat, longitude: dest.lng }]
+                  : []),
               ]}
               strokeColor={colors.light.mutedForeground}
               strokeWidth={2}
               lineDashPattern={[8, 5]}
             />
           )}
-        {nearbyTaxis.length > 0 && (
-          nearbyTaxis.map((taxi) => (
-            <Marker key={taxi.id} coordinate={{ latitude: taxi.lat, longitude: taxi.lng }} title="Taxi cercano">
-              <View style={{ transform: [{ rotate: `${taxi.angle}deg` }] }}>
-                <Text style={{ fontSize: 18 }}>🚕</Text>
-              </View>
-            </Marker>
-          ))
+        {userLoc && (
+          <Marker coordinate={{ latitude: userLoc.lat, longitude: userLoc.lng }} title="Tu ubicación">
+            <View style={styles.userLocationMarker}>
+              <View style={styles.userLocationCenter} />
+            </View>
+          </Marker>
         )}
         {origin && step !== 'selectOrigin' && (
           <Marker coordinate={{ latitude: origin.lat, longitude: origin.lng }} title="Origen">
-            <View style={[styles.markerDot, { backgroundColor: colors.light.primary }]} />
+            <View style={styles.originMarker}><View style={styles.markerCenter} /></View>
           </Marker>
         )}
-        {dest && step === 'confirm' && (
+        {dest && step === 'confirm' && hasFixedDestination && (
           <Marker coordinate={{ latitude: dest.lat, longitude: dest.lng }} title="Destino">
-            <View style={[styles.markerDot, { backgroundColor: colors.light.destructive }]} />
+            <View style={styles.destinationMarker}><View style={styles.markerCenter} /></View>
           </Marker>
         )}
+        {step === 'confirm' && stops.map((stop, index) => (
+          <Marker
+            key={`stop-${index}`}
+            coordinate={{ latitude: stop.lat, longitude: stop.lng }}
+            title={`Parada ${index + 1}: ${stop.address}`}
+          >
+            <View style={styles.stopMarker}>
+              <Text style={styles.stopMarkerText}>{index + 1}</Text>
+            </View>
+          </Marker>
+        ))}
         {pending && isSelectingMode && (
-          <Marker coordinate={{ latitude: pending.lat, longitude: pending.lng }} title={step === 'selectOrigin' ? 'Punto de partida' : 'Destino'}>
-            <View style={[styles.markerDot, { backgroundColor: pinColor }]} />
+          <Marker coordinate={{ latitude: pending.lat, longitude: pending.lng }} title={step === 'selectOrigin' ? 'Punto de partida' : step === 'selectStop' ? 'Parada' : 'Destino'}>
+            <View style={[styles.originMarker, { backgroundColor: pinColor }]}>
+              <View style={styles.markerCenter} />
+            </View>
           </Marker>
         )}
       </MapView>
@@ -934,7 +1034,13 @@ function PassengerHome() {
       {isSelectingMode && (
         <View style={[styles.topLabel, { top: insets.top + (Platform.OS === 'web' ? 67 : 16) }]}>
           <Text style={styles.topLabelText}>
-            {step === 'selectOrigin' ? '📍 Escribe la dirección de tu punto de partida' : '🎯 Escribe la dirección de tu destino'}
+            {step === 'selectOrigin'
+              ? choosingCurrentOrigin
+                ? '📍 ¿Pedir taxi desde tu ubicación actual?'
+                : '📍 Elige otro punto de partida'
+              : step === 'selectStop'
+                ? `📍 Elige la parada ${stops.length + 1} de máximo 5`
+                : '🎯 Escribe la dirección de tu destino'}
           </Text>
         </View>
       )}
@@ -1034,7 +1140,7 @@ function PassengerHome() {
           pointerEvents="box-none"
         >
         <View style={[styles.sheet, styles.sheetStatic, { paddingBottom: insets.bottom + (Platform.OS === 'web' ? 34 : 100) }]}>
-          {step === 'selectDest' && (
+          {step !== 'selectOrigin' && (
             <View style={[styles.addressRow, { marginBottom: 6 }]}>
               <Feather name="circle" size={10} color={colors.light.primary} />
               <Text style={[styles.addressText, { color: colors.light.mutedForeground, fontSize: 13 }]} numberOfLines={1}>
@@ -1043,9 +1149,60 @@ function PassengerHome() {
             </View>
           )}
 
+          {step === 'selectOrigin' && choosingCurrentOrigin ? (
+            <>
+              {isResolvingCurrentOrigin && (
+                <View style={styles.pendingBox}>
+                  <ActivityIndicator color={colors.light.primary} />
+                  <Text style={styles.pendingAddress}>Detectando tu ubicación y su dirección más cercana…</Text>
+                </View>
+              )}
+              {currentOriginError && (
+                <View style={styles.locationNotice}>
+                  <Feather name="alert-circle" size={15} color={colors.light.destructive} />
+                  <Text style={styles.locationNoticeText}>{currentOriginError}</Text>
+                </View>
+              )}
+              {pending && !isResolvingCurrentOrigin && (
+                <View style={styles.pendingBox}>
+                  <Text style={styles.pendingLabel}>Ubicación actual · dirección aproximada</Text>
+                  <Text style={styles.pendingAddress} numberOfLines={3}>{pending.address}</Text>
+                  <Text style={styles.pendingHint}>Revisa el pin del mapa. Si no estás aquí, puedes elegir otro punto.</Text>
+                </View>
+              )}
+              <TouchableOpacity
+                style={[styles.primaryBtn, (!pending || isResolvingCurrentOrigin) && styles.btnDisabled]}
+                onPress={confirmOrigin}
+                disabled={!pending || isResolvingCurrentOrigin}
+                activeOpacity={0.85}
+              >
+                {isResolvingCurrentOrigin
+                  ? <ActivityIndicator color={colors.light.primaryForeground} />
+                  : <Feather name="check" size={18} color={colors.light.primaryForeground} />}
+                <Text style={styles.primaryBtnText}>Sí, es mi punto de partida</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.skipBtn}
+                onPress={() => {
+                  setChoosingCurrentOrigin(false);
+                  setCurrentOriginError(null);
+                  setPending(null);
+                  setQuery('');
+                  setResults([]);
+                }}
+                activeOpacity={0.85}
+              >
+                <Text style={styles.skipBtnText}>No, seleccionar otro punto de partida</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.secondaryBtn} onPress={resetSelection}>
+                <Text style={styles.secondaryBtnText}>Cancelar</Text>
+              </TouchableOpacity>
+            </>
+          ) : (
+          <>
           <View style={styles.searchRow}>
             <Feather
-              name={step === 'selectOrigin' ? 'circle' : 'map-pin'}
+              name={step === 'selectOrigin' ? 'circle' : step === 'selectStop' ? 'plus-circle' : 'map-pin'}
               size={14}
               color={pinColor}
             />
@@ -1053,7 +1210,13 @@ function PassengerHome() {
               style={styles.searchInput}
               value={query}
               onChangeText={(t) => { setQuery(t); setPending(null); }}
-              placeholder={step === 'selectOrigin' ? 'Ej: Calle 45 # 20-15, Medellín' : '¿A dónde vas? Ej: Cra 7 # 32-10'}
+              placeholder={
+                step === 'selectOrigin'
+                  ? 'Ej: Calle 45 # 20-15, Medellín'
+                  : step === 'selectStop'
+                    ? '¿Dónde quieres hacer la parada?'
+                    : '¿A dónde vas? Ej: Cra 7 # 32-10'
+              }
               placeholderTextColor={colors.light.mutedForeground}
               autoCorrect={false}
             />
@@ -1091,23 +1254,33 @@ function PassengerHome() {
           <TouchableOpacity
             style={[
               styles.primaryBtn,
-              step === 'selectDest' && { backgroundColor: colors.light.destructive },
+              step !== 'selectOrigin' && { backgroundColor: colors.light.destructive },
               !pending && styles.btnDisabled,
             ]}
-            onPress={step === 'selectOrigin' ? confirmOrigin : confirmDest}
+            onPress={step === 'selectOrigin' ? confirmOrigin : step === 'selectStop' ? confirmStop : confirmDest}
             disabled={!pending}
             activeOpacity={0.85}
           >
             <Feather name="check" size={18} color={colors.light.primaryForeground} />
             <Text style={styles.primaryBtnText}>
-              {step === 'selectOrigin' ? 'Sí, es mi punto de partida' : 'Sí, es mi destino'}
+              {step === 'selectOrigin'
+                ? 'Sí, es mi punto de partida'
+                : step === 'selectStop'
+                  ? `Sí, agregar parada ${stops.length + 1}`
+                  : 'Sí, es mi destino'}
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.secondaryBtn}
-            onPress={step === 'selectOrigin' ? resetSelection : () => { setStep('selectOrigin'); setPending(origin); setQuery(origin?.address ?? ''); setResults([]); }}
+            onPress={step === 'selectOrigin'
+              ? resetSelection
+              : step === 'selectStop'
+                ? () => { setStep('confirm'); setPending(null); setQuery(''); setResults([]); }
+                : () => { setStep('selectOrigin'); setPending(origin); setQuery(origin?.address ?? ''); setResults([]); }}
           >
-            <Text style={styles.secondaryBtnText}>{step === 'selectOrigin' ? 'Cancelar' : '← Cambiar origen'}</Text>
+            <Text style={styles.secondaryBtnText}>
+              {step === 'selectOrigin' ? 'Cancelar' : step === 'selectStop' ? '← Volver a la ruta' : '← Cambiar origen'}
+            </Text>
           </TouchableOpacity>
 
           {/* Allow skipping destination when selecting destination */}
@@ -1120,33 +1293,86 @@ function PassengerHome() {
               <Text style={styles.skipBtnText}>Omitir destino (lo diré después)</Text>
             </TouchableOpacity>
           )}
+          </>
+          )}
         </View>
         </KeyboardAwareScrollViewCompat>
       )}
 
       {/* Bottom sheet — confirm */}
       {step === 'confirm' && origin && dest && (
-        <View style={[styles.sheet, { paddingBottom: insets.bottom + (Platform.OS === 'web' ? 34 : 100) }]}>
+        <KeyboardAwareScrollViewCompat
+          maxExtraScroll={160}
+          keyboardVerticalOffset={insets.top + (Platform.OS === 'web' ? 67 : 60)}
+          style={styles.sheetKeyboardWrap}
+          contentContainerStyle={{ flexGrow: 1, justifyContent: 'flex-end' }}
+          pointerEvents="box-none"
+        >
+        <View style={[styles.sheet, styles.sheetStatic, { paddingBottom: insets.bottom + (Platform.OS === 'web' ? 34 : 100) }]}>
           <View style={styles.routeSummary}>
             <View style={styles.routeRow}>
               <Feather name="circle" size={10} color={colors.light.primary} />
               <Text style={styles.routeText} numberOfLines={2}>{origin.address}</Text>
             </View>
-            <View style={[styles.routeConnector]} />
+            {stops.map((stop, index) => (
+              <View key={`stop-route-${index}`}>
+                <View style={styles.routeConnector} />
+                <View style={styles.routeRow}>
+                  <View style={styles.stopNumberBadge}>
+                    <Text style={styles.stopNumberText}>{index + 1}</Text>
+                  </View>
+                  <Text style={styles.routeText} numberOfLines={2}>{stop.address}</Text>
+                  <TouchableOpacity
+                    accessibilityLabel={`Quitar parada ${index + 1}`}
+                    onPress={() => setStops(current => current.filter((_, stopIndex) => stopIndex !== index))}
+                    hitSlop={8}
+                  >
+                    <Feather name="x-circle" size={17} color={colors.light.mutedForeground} />
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ))}
+            <View style={styles.routeConnector} />
             <View style={styles.routeRow}>
-              <Feather name="map-pin" size={10} color={colors.light.destructive} />
-              <Text style={styles.routeText} numberOfLines={2}>{dest.address}</Text>
+              <Feather
+                name={hasFixedDestination ? 'map-pin' : 'help-circle'}
+                size={10}
+                color={hasFixedDestination ? colors.light.destructive : colors.light.mutedForeground}
+              />
+              <Text style={styles.routeText} numberOfLines={2}>
+                {hasFixedDestination ? dest.address : 'Destino por confirmar · taxímetro'}
+              </Text>
             </View>
           </View>
 
-          {dest.lat !== origin.lat || dest.lng !== origin.lng ? <View style={styles.priceRow}>
+          <TouchableOpacity
+            style={styles.addStopButton}
+            onPress={startSelectStop}
+            disabled={stops.length >= 5}
+            activeOpacity={0.75}
+          >
+            <Feather name="plus" size={15} color={stops.length >= 5 ? colors.light.mutedForeground : colors.light.primary} />
+            <Text style={[styles.addStopText, stops.length >= 5 && { color: colors.light.mutedForeground }]}>
+              {stops.length >= 5 ? 'Máximo 5 paradas' : 'Añadir parada'}
+            </Text>
+          </TouchableOpacity>
+          {routeDurationSeconds != null && (
+            <Text style={styles.routeEstimate}>
+              Ruta recomendada · {routeDistanceMeters == null ? '' : `${(routeDistanceMeters / 1000).toFixed(1)} km · `}
+              {routeDurationSeconds < 60 ? 'menos de 1 min' : `${Math.ceil(routeDurationSeconds / 60)} min aprox.`}
+            </Text>
+          )}
+
+          {hasFixedDestination ? <View style={styles.priceRow}>
             <View>
               <Text style={styles.priceLabel}>Precio estimado</Text>
-              <Text style={styles.priceNote}>Tarifa sugerida económica · puede variar</Text>
+              <Text style={styles.priceNote}>
+                Tarifa sugerida · puede variar{stops.length > 0 ? ` · ${stops.length} parada${stops.length === 1 ? '' : 's'}: +$${(stops.length <= 1 ? 0 : stops.length * 2000).toLocaleString('es-CO')}` : ''}
+              </Text>
             </View>
             <Text style={styles.priceValue}>${estimatedPrice.toLocaleString('es-CO')}</Text>
           </View> : <Text style={styles.priceNote}>Sin destino: la tarifa se definirá cuando indiques el destino.</Text>}
-          {dest.lat !== origin.lat || dest.lng !== origin.lng ? <>
+          {hasFixedDestination ? <>
             <Text style={styles.distanceNote}>{distanceKm.toFixed(1)} km · Taxi</Text>
             <Text style={styles.offerHint}>
               Acepta la tarifa sugerida o aumenta tu oferta en múltiplos de $500. No puedes ofrecer menos.
@@ -1204,7 +1430,7 @@ function PassengerHome() {
           <TouchableOpacity style={styles.primaryBtn} onPress={requestTaxi} disabled={createTrip.isPending} activeOpacity={0.85}>
             {createTrip.isPending
               ? <ActivityIndicator color={colors.light.primaryForeground} />
-              : <><Feather name="navigation" size={18} color={colors.light.primaryForeground} /><Text style={styles.primaryBtnText}>Solicitar taxi</Text></>
+              : <><Feather name="navigation" size={18} color={colors.light.primaryForeground} /><Text style={styles.primaryBtnText}>{hasFixedDestination ? 'Solicitar taxi' : 'Solicitar taxi sin destino'}</Text></>
             }
           </TouchableOpacity>
           <TouchableOpacity
@@ -1217,24 +1443,66 @@ function PassengerHome() {
             }}
           >
             <Text style={styles.secondaryBtnText}>Cambiar ruta</Text>
-          </TouchableOpacity>
+        </TouchableOpacity>
         </View>
+        </KeyboardAwareScrollViewCompat>
       )}
 
       {/* Bottom sheet — confirm (origin set, destination omitted) */}
       {step === 'confirm' && origin && !dest && (
-        <View style={[styles.sheet, { paddingBottom: insets.bottom + (Platform.OS === 'web' ? 34 : 100) }]}>
+        <KeyboardAwareScrollViewCompat
+          maxExtraScroll={160}
+          keyboardVerticalOffset={insets.top + (Platform.OS === 'web' ? 67 : 60)}
+          style={styles.sheetKeyboardWrap}
+          contentContainerStyle={{ flexGrow: 1, justifyContent: 'flex-end' }}
+          pointerEvents="box-none"
+        >
+        <View style={[styles.sheet, styles.sheetStatic, { paddingBottom: insets.bottom + (Platform.OS === 'web' ? 34 : 100) }]}>
           <View style={styles.routeSummary}>
             <View style={styles.routeRow}>
               <Feather name="circle" size={10} color={colors.light.primary} />
               <Text style={styles.routeText} numberOfLines={2}>{origin.address}</Text>
             </View>
-            <View style={[styles.routeConnector]} />
+            {stops.map((stop, index) => (
+              <View key={`meter-stop-${index}`}>
+                <View style={styles.routeConnector} />
+                <View style={styles.routeRow}>
+                  <View style={styles.stopNumberBadge}><Text style={styles.stopNumberText}>{index + 1}</Text></View>
+                  <Text style={styles.routeText} numberOfLines={2}>{stop.address}</Text>
+                  <TouchableOpacity
+                    accessibilityLabel={`Quitar parada ${index + 1}`}
+                    onPress={() => setStops(current => current.filter((_, stopIndex) => stopIndex !== index))}
+                    hitSlop={8}
+                  >
+                    <Feather name="x-circle" size={17} color={colors.light.mutedForeground} />
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ))}
+            <View style={styles.routeConnector} />
             <View style={styles.routeRow}>
               <Feather name="map-pin" size={10} color={colors.light.destructive} />
               <Text style={styles.routeText} numberOfLines={1}>Destino por confirmar</Text>
             </View>
           </View>
+
+          <TouchableOpacity
+            style={styles.addStopButton}
+            onPress={startSelectStop}
+            disabled={stops.length >= 5}
+            activeOpacity={0.75}
+          >
+            <Feather name="plus" size={15} color={stops.length >= 5 ? colors.light.mutedForeground : colors.light.primary} />
+            <Text style={[styles.addStopText, stops.length >= 5 && { color: colors.light.mutedForeground }]}>
+              {stops.length >= 5 ? 'Máximo 5 paradas' : 'Añadir parada'}
+            </Text>
+          </TouchableOpacity>
+          {routeDurationSeconds != null && (
+            <Text style={styles.routeEstimate}>
+              Ruta recomendada hasta las paradas · {routeDistanceMeters == null ? '' : `${(routeDistanceMeters / 1000).toFixed(1)} km · `}
+              {routeDurationSeconds < 60 ? 'menos de 1 min' : `${Math.ceil(routeDurationSeconds / 60)} min aprox.`}
+            </Text>
+          )}
 
           <View style={styles.noDestinationCard}>
             <Feather name="info" size={17} color={colors.light.primary} />
@@ -1304,6 +1572,7 @@ function PassengerHome() {
             <Text style={styles.secondaryBtnText}>Cambiar ruta</Text>
           </TouchableOpacity>
         </View>
+        </KeyboardAwareScrollViewCompat>
       )}
     </View>
   );
@@ -1665,6 +1934,14 @@ function DriverHome() {
               </View>
               <View style={{ gap: 4 }}>
                 <View style={styles.reqRow}><Feather name="circle" size={9} color={colors.light.primary} /><Text style={styles.reqText} numberOfLines={1}>{req.originAddress}</Text></View>
+                {Array.isArray(req.stops) && req.stops.length > 0 && (
+                  <View style={styles.reqRow}>
+                    <Feather name="map-pin" size={9} color={colors.light.primary} />
+                    <Text style={styles.reqText} numberOfLines={2}>
+                      {req.stops.map((stop: Pin, index: number) => `Parada ${index + 1}: ${stop.address}`).join(' · ')}
+                    </Text>
+                  </View>
+                )}
                 {req.destinationAddress && req.destinationAddress !== req.originAddress && (
                   <View style={styles.reqRow}><Feather name="map-pin" size={9} color={colors.light.destructive} /><Text style={styles.reqText} numberOfLines={1}>{req.destinationAddress}</Text></View>
                 )}
@@ -1885,6 +2162,11 @@ const styles = StyleSheet.create({
   routeRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
   routeText: { flex: 1, fontSize: 14, color: colors.light.foreground, fontFamily: 'Inter_400Regular', lineHeight: 20 },
   routeConnector: { width: 1, height: 12, backgroundColor: colors.light.border, marginLeft: 5 },
+  stopNumberBadge: { width: 16, height: 16, borderRadius: 8, backgroundColor: colors.light.primary, alignItems: 'center', justifyContent: 'center' },
+  stopNumberText: { color: colors.light.primaryForeground, fontSize: 10, fontFamily: 'Inter_700Bold' },
+  addStopButton: { flexDirection: 'row', alignItems: 'center', gap: 5, alignSelf: 'flex-start', paddingVertical: 3 },
+  addStopText: { fontSize: 12, color: colors.light.primary, fontFamily: 'Inter_600SemiBold' },
+  routeEstimate: { fontSize: 12, color: colors.light.mutedForeground, fontFamily: 'Inter_600SemiBold' },
   priceRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   priceLabel: { fontSize: 14, color: colors.light.mutedForeground, fontFamily: 'Inter_400Regular' },
   priceNote: { fontSize: 11, color: '#FFB800', fontFamily: 'Inter_400Regular', marginTop: 2 },
@@ -1965,7 +2247,13 @@ const styles = StyleSheet.create({
   },
   onlineEmptyTitle: { fontSize: 14, fontWeight: '700', color: colors.light.foreground, fontFamily: 'Inter_700Bold' },
   onlineEmptyText: { fontSize: 12, color: colors.light.mutedForeground, fontFamily: 'Inter_400Regular', marginTop: 2 },
-  markerDot: { width: 16, height: 16, borderRadius: 8, borderWidth: 2, borderColor: '#fff' },
+  originMarker: { width: 28, height: 28, borderRadius: 14, backgroundColor: '#16A36A', borderWidth: 3, borderColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#0F172A', shadowOpacity: 0.25, shadowRadius: 5, shadowOffset: { width: 0, height: 2 }, elevation: 4 },
+  destinationMarker: { width: 28, height: 28, borderRadius: 14, backgroundColor: '#E5484D', borderWidth: 3, borderColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#0F172A', shadowOpacity: 0.25, shadowRadius: 5, shadowOffset: { width: 0, height: 2 }, elevation: 4 },
+  markerCenter: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#fff' },
+  stopMarker: { width: 27, height: 27, borderRadius: 14, backgroundColor: '#FFB800', borderWidth: 2, borderColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#0F172A', shadowOpacity: 0.24, shadowRadius: 4, shadowOffset: { width: 0, height: 2 }, elevation: 4 },
+  stopMarkerText: { color: colors.light.primaryForeground, fontSize: 12, fontFamily: 'Inter_700Bold' },
+  userLocationMarker: { width: 23, height: 23, borderRadius: 12, backgroundColor: 'rgba(37,99,235,0.2)', alignItems: 'center', justifyContent: 'center' },
+  userLocationCenter: { width: 11, height: 11, borderRadius: 6, backgroundColor: '#2563EB', borderWidth: 2, borderColor: '#fff' },
   // Panic button
   panicBtnWrap: {
     position: 'absolute',

@@ -102,6 +102,6 @@ export function getApiUrl(path = '/api'): string {
 }
 
 export function getMapTileUrl(): string {
-  const base = __DEV__ ? 'http://127.0.0.1:3000' : getApiBaseUrl().replace(/\/+$/, '');
-  return `${base}/api/map-tiles/{z}/{x}/{y}.png`;
+  const base = getApiBaseUrl().replace(/\/+$/, '');
+  return `${base}/api/map-tiles/{z}/{x}/{y}.png?v=esri`;
 }

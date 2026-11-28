@@ -270,31 +270,36 @@ paths:
   /trips/nearby:
     get:
       operationId: getNearbyTrips
-      summary: Get nearby pending trip requests (driver)
+      summary: Get pending trip requests for a driver (distance filter temporarily disabled)
       parameters:
         - in: query
           name: lat
           required: true
+          description: Retained for client compatibility; not used for distance filtering.
           schema:
             type: number
         - in: query
           name: lng
           required: true
+          description: Retained for client compatibility; not used for distance filtering.
           schema:
             type: number
         - in: query
           name: radius
+          description: Retained for client compatibility; not used for distance filtering.
           schema:
             type: number
       responses:
         "200":
-          description: Nearby trips
+          description: Pending trips, regardless of distance from the driver
           content:
             application/json:
               schema:
                 type: array
                 items:
                   $ref: "#/components/schemas/Trip"
+        "403":
+          description: Only drivers can view available trips
 
   # ─── DRIVERS ─────────────────────────────────────────────────────────────────
   /drivers/status:
@@ -675,9 +680,26 @@ components:
           enum: [economico, ejecutivo, taxi, moto]
 
     # ─── TRIP ─────────────────────────────────────────────────────────────────
+    TripStop:
+      type: object
+      required: [lat, lng, address]
+      properties:
+        lat:
+          type: number
+          minimum: -90
+          maximum: 90
+        lng:
+          type: number
+          minimum: -180
+          maximum: 180
+        address:
+          type: string
+          minLength: 1
+          maxLength: 240
+
     Trip:
       type: object
-      required: [id, passengerId, status, originLat, originLng, originAddress, vehicleType, paymentMethod, createdAt]
+      required: [id, passengerId, status, originLat, originLng, originAddress, vehicleType, paymentMethod, createdAt, stops]
       properties:
         id:
           type: integer
@@ -702,6 +724,10 @@ components:
           type: ["string", "null"]
         destinationPending:
           type: boolean
+        stops:
+          type: array
+          items:
+            $ref: "#/components/schemas/TripStop"
         vehicleType:
           type: string
         estimatedPrice:
@@ -714,14 +740,18 @@ components:
           type: ["number", "null"]
         finalPrice:
           type: ["number", "null"]
+        actualPrice:
+          type: ["number", "null"]
         distanceKm:
           type: ["number", "null"]
         paymentMethod:
           type: string
-          enum: [cash, card]
+          enum: [cash, nequi, daviplata, breve]
         cancelReason:
           type: ["string", "null"]
         startedAt:
+          type: ["string", "null"]
+        driverAcceptedAt:
           type: ["string", "null"]
         completedAt:
           type: ["string", "null"]
@@ -751,15 +781,6 @@ components:
       type: object
       required: [originLat, originLng, originAddress, vehicleType, paymentMethod]
       properties:
-        destinationLat:
-          type: ["number","null"]
-        destinationLng:
-          type: ["number","null"]
-        destinationAddress:
-          type: ["string","null"]
-        destinationPending:
-          type: boolean
-      properties:
         originLat:
           type: number
         originLng:
@@ -772,12 +793,19 @@ components:
           type: ["number", "null"]
         destinationAddress:
           type: ["string", "null"]
+        destinationPending:
+          type: boolean
+        stops:
+          type: array
+          maxItems: 5
+          items:
+            $ref: "#/components/schemas/TripStop"
         vehicleType:
           type: string
           enum: [economico, ejecutivo, taxi, moto]
         paymentMethod:
           type: string
-          enum: [cash, card]
+          enum: [cash, nequi, daviplata, breve]
         estimatedPrice:
           type: number
         passengerOffer:
@@ -812,13 +840,40 @@ components:
           type: string
         createdAt:
           type: string
+        attachments:
+          type: array
+          items:
+            type: object
+            required: [name, mimeType, size, url]
+            properties:
+              name:
+                type: string
+              mimeType:
+                type: string
+              size:
+                type: integer
+              url:
+                type: string
 
     MessageInput:
       type: object
-      required: [content]
       properties:
         content:
           type: string
+        attachments:
+          type: array
+          items:
+            type: object
+            required: [name, mimeType, size, data]
+            properties:
+              name:
+                type: string
+              mimeType:
+                type: string
+              size:
+                type: integer
+              data:
+                type: string
 
     # ─── RATING ───────────────────────────────────────────────────────────────
     Rating:

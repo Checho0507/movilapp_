@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
-import { tripsTable, messagesTable, ratingsTable, usersTable, subscriptionsTable } from "@workspace/db";
+import { tripsTable, messagesTable, ratingsTable, usersTable, subscriptionsTable, type TripStop } from "@workspace/db";
 import { eq, and, desc, sql, inArray } from "drizzle-orm";
 import { authenticate } from "../lib/auth.js";
 import { formatUser } from "./auth.js";
@@ -53,15 +53,13 @@ export function setIO(ioInstance: IOServer) {
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 /**
- * Re-broadcast trip:new_request every 30s for up to 2 minutes to nearby eligible drivers.
+ * Re-broadcast trip:new_request every 30s for up to 2 minutes to eligible online drivers.
  * If nobody accepts within 2 minutes, the trip auto-cancels and informs the passenger.
  */
 async function scheduleRetries(
   tripId: number,
   passengerId: number,
   paymentMethod: string,
-  originLat: number,
-  originLng: number,
   enriched: any,
 ) {
   const retryDelaysMs = [30_000, 60_000, 90_000, 120_000];
@@ -73,7 +71,7 @@ async function scheduleRetries(
       .from(tripsTable).where(eq(tripsTable.id, tripId)).limit(1);
     if (!current || current.status !== "pending") return;
 
-    const eligibleIds = await getEligibleDriverIds(paymentMethod, originLat, originLng);
+    const eligibleIds = await getEligibleDriverIds(paymentMethod);
     for (const driverId of eligibleIds) {
       io?.to(`user:${driverId}`).emit("trip:new_request", enriched);
     }
@@ -156,12 +154,83 @@ export function calculateEconomicalFare(distanceKm: number): number {
   return roundAutomaticFare(taxiReference * 0.8);
 }
 
+export const MAX_TRIP_STOPS = 5;
+const STOP_SURCHARGE_COP = 2_000;
+
+export function calculateStopSurcharge(stopCount: number): number {
+  if (!Number.isInteger(stopCount) || stopCount < 0 || stopCount > MAX_TRIP_STOPS) {
+    throw new Error(`El viaje admite entre 0 y ${MAX_TRIP_STOPS} paradas`);
+  }
+  return stopCount <= 1 ? 0 : stopCount * STOP_SURCHARGE_COP;
+}
+
+export function calculateTripMinimumFare(distanceKm: number, stopCount: number): number {
+  return calculateEconomicalFare(distanceKm) + calculateStopSurcharge(stopCount);
+}
+
+export function normalizeTripStops(input: unknown): TripStop[] {
+  if (input == null) return [];
+  if (!Array.isArray(input)) throw new Error("Las paradas deben enviarse como una lista");
+  if (input.length > MAX_TRIP_STOPS) {
+    throw new Error(`El viaje admite máximo ${MAX_TRIP_STOPS} paradas`);
+  }
+
+  return input.map((stop, index) => {
+    if (!stop || typeof stop !== "object") {
+      throw new Error(`La parada ${index + 1} no es válida`);
+    }
+
+    const value = stop as Record<string, unknown>;
+    const parseCoordinate = (coordinate: unknown) =>
+      typeof coordinate === "number"
+        ? coordinate
+        : typeof coordinate === "string" && coordinate.trim()
+          ? Number(coordinate)
+          : Number.NaN;
+    const lat = parseCoordinate(value.lat);
+    const lng = parseCoordinate(value.lng);
+    const address = typeof value.address === "string" ? value.address.trim() : "";
+    if (
+      !Number.isFinite(lat) || lat < -90 || lat > 90 ||
+      !Number.isFinite(lng) || lng < -180 || lng > 180 ||
+      !address || address.length > 240
+    ) {
+      throw new Error(`La ubicación de la parada ${index + 1} no es válida`);
+    }
+    return { lat, lng, address };
+  });
+}
+
 export function validateFare(value: unknown, minimum: number): number {
   const fare = Number(value);
   if (!Number.isFinite(fare) || fare < minimum || !Number.isInteger(fare) || fare % FARE_INCREMENT_COP !== 0) {
     throw new Error(`La tarifa debe ser un múltiplo de ${FARE_INCREMENT_COP} COP y no menor a ${minimum} COP`);
   }
   return fare;
+}
+
+export function resolveAcceptedTripFare(input: {
+  minimumFare: number | null;
+  destinationPending: boolean;
+  passengerOffer: number | null;
+  driverCounteroffer: number | null;
+  fare?: number | null;
+}): number | null {
+  if (input.minimumFare == null) {
+    if (
+      input.destinationPending &&
+      input.passengerOffer == null &&
+      input.driverCounteroffer == null &&
+      input.fare == null
+    ) {
+      return null;
+    }
+    throw new Error("No se puede aceptar una carrera sin destino y tarifa");
+  }
+
+  const passengerFare = input.passengerOffer ?? input.minimumFare;
+  const requestedFare = input.fare ?? input.driverCounteroffer ?? passengerFare;
+  return validateFare(requestedFare, passengerFare);
 }
 
 function formatTrip(
@@ -189,6 +258,7 @@ function formatTrip(
     finalPrice: trip.finalPrice != null ? Number(trip.finalPrice) : null,
     actualPrice: trip.actualPrice != null ? Number(trip.actualPrice) : null,
     distanceKm: trip.distanceKm != null ? Number(trip.distanceKm) : null,
+    stops: trip.stops ?? [],
     paymentMethod: trip.paymentMethod,
     cancelReason: trip.cancelReason,
     // Last 2 digits of passenger phone — used by driver to verify passenger identity
@@ -223,54 +293,15 @@ async function enrichTrip(trip: typeof tripsTable.$inferSelect) {
 }
 
 /**
- * Haversine distance filter: returns true when the driver is within `radiusKm` of the origin.
- * Requires currentLat/currentLng to be non-null.
+ * Find eligible online drivers without applying a distance limit.
+ * Digital trips are still restricted to drivers who accept the payment method.
  */
-function withinRadius(lat: number, lng: number, radiusKm = 1) {
-  return sql`
-    ${usersTable.currentLat} IS NOT NULL
-    AND ${usersTable.currentLng} IS NOT NULL
-    AND (
-      2 * 6371 * asin(sqrt(
-        pow(sin(radians((${usersTable.currentLat}::numeric - ${lat}) / 2)), 2)
-        + cos(radians(${lat}))
-        * cos(radians(${usersTable.currentLat}::numeric))
-        * pow(sin(radians((${usersTable.currentLng}::numeric - ${lng}) / 2)), 2)
-      ))
-    ) <= ${radiusKm}
-  `;
-}
-
-/**
- * Find eligible online driver IDs within 1 km of the trip origin,
- * filtered by payment method.
- * - cash: all nearby online drivers
- * - nequi/daviplata/breve: only nearby drivers who have that method in acceptedPayments
- */
-async function getOnlineDriverIds(): Promise<number[]> {
- const rows = await db
-   .select({ id: usersTable.id })
-   .from(usersTable)
-   .where(
-     and(
-       eq(usersTable.role, "driver"),
-       eq(usersTable.isOnline, true),
-       eq(usersTable.isActive, true),
-     )
-   );
- return rows.map(r => r.id);
-}
-
-async function getEligibleDriverIds(
-  paymentMethod: string,
-  originLat: number,
-  originLng: number,
-): Promise<number[]> {
+async function getEligibleDriverIds(paymentMethod: string): Promise<number[]> {
+  // Distance matching is temporarily disabled so every eligible online driver can receive requests.
   const baseConditions = and(
     eq(usersTable.role, "driver"),
     eq(usersTable.isOnline, true),
     eq(usersTable.isActive, true),
-    withinRadius(originLat, originLng, 1),
   );
 
   if (paymentMethod === "cash") {
@@ -281,7 +312,7 @@ async function getEligibleDriverIds(
     return rows.map(r => r.id);
   }
 
-  // Digital method: driver must also have opted in
+  // Digital method: driver must also have opted in.
   const rows = await db
     .select({ id: usersTable.id })
     .from(usersTable)
@@ -289,6 +320,20 @@ async function getEligibleDriverIds(
       and(
         baseConditions,
         sql`${usersTable.acceptedPayments} @> ARRAY[${paymentMethod}]::text[]`,
+      )
+    );
+  return rows.map(r => r.id);
+}
+
+async function getOnlineDriverIds(): Promise<number[]> {
+  const rows = await db
+    .select({ id: usersTable.id })
+    .from(usersTable)
+    .where(
+      and(
+        eq(usersTable.role, "driver"),
+        eq(usersTable.isOnline, true),
+        eq(usersTable.isActive, true),
       )
     );
   return rows.map(r => r.id);
@@ -329,12 +374,22 @@ router.post("/", authenticate, async (req, res) => {
     destinationLat, destinationLng, destinationAddress,
     vehicleType, paymentMethod,     estimatedPrice, passengerOffer,
     destinationPending,
+    stops: rawStops,
   } = req.body as {
     originLat: number; originLng: number; originAddress: string;
     destinationLat?: number; destinationLng?: number; destinationAddress?: string;
     vehicleType: string; paymentMethod: string; estimatedPrice?: number; passengerOffer?: number;
     destinationPending?: boolean;
+    stops?: unknown;
   };
+
+  let stops: TripStop[];
+  try {
+    stops = normalizeTripStops(rawStops);
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : "Paradas inválidas" });
+    return;
+  }
 
   const destinationResolution = resolveTripDestination({
     originLat,
@@ -357,10 +412,20 @@ router.post("/", authenticate, async (req, res) => {
       ? originAddress.trim()
       : "Ubicación de origen";
 
+  const routeWaypoints = [
+    { lat: Number(originLat), lng: Number(originLng) },
+    ...stops,
+    { lat: Number(finalDestinationLat), lng: Number(finalDestinationLng) },
+  ];
   const distanceKm = destinationResolution.hasDestination
-    ? haversine(Number(originLat), Number(originLng), Number(finalDestinationLat), Number(finalDestinationLng))
+    ? routeWaypoints.slice(1).reduce((distance, point, index) => {
+        const previous = routeWaypoints[index];
+        return distance + haversine(previous.lat, previous.lng, point.lat, point.lng);
+      }, 0)
     : null;
-  const minimumFare = distanceKm == null ? null : calculateEconomicalFare(distanceKm);
+  const minimumFare = distanceKm == null
+    ? null
+    : calculateTripMinimumFare(distanceKm, stops.length);
   let validatedOffer: number | null = null;
   if (passengerOffer != null) {
     if (minimumFare == null) {
@@ -378,10 +443,11 @@ router.post("/", authenticate, async (req, res) => {
     originLat: String(originLat),
     originLng: String(originLng),
     originAddress: normalizedOriginAddress || "Ubicación de origen",
-    destinationLat: destinationResolution.hasDestination ? String(finalDestinationLat) : null,
-    destinationLng: destinationResolution.hasDestination ? String(finalDestinationLng) : null,
-    destinationAddress: destinationResolution.hasDestination ? finalDestinationAddress : null,
+    destinationLat: String(finalDestinationLat),
+    destinationLng: String(finalDestinationLng),
+    destinationAddress: finalDestinationAddress,
     destinationPending: tripDestinationPending,
+    stops,
     vehicleType,
     paymentMethod,
     estimatedPrice: minimumFare == null ? null : String(minimumFare),
@@ -392,47 +458,30 @@ router.post("/", authenticate, async (req, res) => {
 
   const enriched = await enrichTrip(trip);
 
-  // Notify immediately to nearby eligible drivers and, as a fallback, to all online drivers
-  // so the trip appears without waiting for slow reconnections or stale location data.
-  const eligibleIds = await getEligibleDriverIds(paymentMethod ?? "cash", originLat, originLng);
+  // Notify eligible online drivers immediately, regardless of their distance from the origin.
+  const eligibleIds = await getEligibleDriverIds(paymentMethod ?? "cash");
   const fallbackIds = eligibleIds.length > 0 ? eligibleIds : await getOnlineDriverIds();
-  const broadcastIds = [...new Set(fallbackIds)];
-  for (const driverId of broadcastIds) {
+  for (const driverId of new Set(fallbackIds)) {
     io?.to(`user:${driverId}`).emit("trip:new_request", enriched);
   }
 
   res.status(201).json(enriched);
 
   // Fire-and-forget: retry notifications and auto-cancel if no driver accepts
-  scheduleRetries(trip.id, user.userId, paymentMethod ?? "cash", originLat, originLng, enriched).catch(() => {});
+  scheduleRetries(trip.id, user.userId, paymentMethod ?? "cash", enriched).catch(() => {});
 });
 
 // GET /api/trips/nearby (must be before /api/trips/:id)
 router.get("/nearby", authenticate, async (req, res) => {
-  const { lat, lng, radius = "5" } = req.query as Record<string, string>;
-  if (!lat || !lng) {
-    res.status(400).json({ error: "lat and lng are required" });
+  if (req.user?.role !== "driver") {
+    res.status(403).json({ error: "Only drivers can view available trips" });
     return;
   }
-
-  const latN = Number(lat);
-  const lngN = Number(lng);
-  const radiusKm = Number(radius);
-
-  // ~1 degree lat = 111km
-  const deltaLat = radiusKm / 111;
-  const deltaLng = radiusKm / (111 * Math.cos((latN * Math.PI) / 180));
 
   const trips = await db
     .select()
     .from(tripsTable)
-    .where(
-      and(
-        eq(tripsTable.status, "pending"),
-        sql`${tripsTable.originLat}::numeric BETWEEN ${latN - deltaLat} AND ${latN + deltaLat}`,
-        sql`${tripsTable.originLng}::numeric BETWEEN ${lngN - deltaLng} AND ${lngN + deltaLng}`
-      )
-    )
+    .where(eq(tripsTable.status, "pending"))
     .orderBy(desc(tripsTable.createdAt))
     .limit(20);
 
@@ -515,21 +564,19 @@ router.patch("/:id/status", authenticate, async (req, res) => {
       return;
     }
 
-    const minimum = (trip as any).minimumFare == null ? null : Number((trip as any).minimumFare);
-    if (minimum == null) {
-      res.status(400).json({ error: "No se puede aceptar una carrera sin destino y tarifa" });
+    try {
+      const acceptedFare = resolveAcceptedTripFare({
+        minimumFare: (trip as any).minimumFare == null ? null : Number((trip as any).minimumFare),
+        destinationPending: (trip as any).destinationPending === true,
+        passengerOffer: (trip as any).passengerOffer == null ? null : Number((trip as any).passengerOffer),
+        driverCounteroffer: (trip as any).driverCounteroffer == null ? null : Number((trip as any).driverCounteroffer),
+        fare,
+      });
+      updates.finalPrice = acceptedFare == null ? null : String(acceptedFare);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : "Tarifa inválida" });
       return;
     }
-    const passengerFare = (trip as any).passengerOffer != null
-      ? Number((trip as any).passengerOffer)
-      : minimum;
-    const requestedFare = fare ?? ((trip as any).driverCounteroffer != null
-      ? Number((trip as any).driverCounteroffer)
-      : passengerFare);
-    try {
-      updates.finalPrice = String(validateFare(requestedFare, passengerFare));
-    }
-    catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : "Tarifa inválida" }); return; }
     updates.driverId = user.userId;
     updates.driverAcceptedAt = new Date();
   } else if (status === "in_progress") {
