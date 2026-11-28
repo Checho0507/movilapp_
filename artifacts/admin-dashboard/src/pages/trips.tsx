@@ -203,10 +203,11 @@ export default function TripsPage() {
                         </td>
                         <td className="px-6 py-4">
                           <p className="text-sm font-mono font-medium text-foreground">
-                            $
-                            {(
-                              trip.finalPrice || trip.estimatedPrice
-                            ).toLocaleString("es-CO")}
+                            {trip.finalPrice != null
+                              ? `$${trip.finalPrice.toLocaleString("es-CO")}`
+                              : trip.destinationPending || trip.estimatedPrice == null
+                                ? "Por definir"
+                                : `$${trip.estimatedPrice.toLocaleString("es-CO")}`}
                           </p>
                           {trip.distanceKm && (
                             <p className="text-xs text-muted-foreground">

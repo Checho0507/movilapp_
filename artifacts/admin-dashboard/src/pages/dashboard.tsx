@@ -254,12 +254,17 @@ export default function DashboardPage() {
                             <span className="text-muted-foreground">De:</span> {trip.originAddress}
                           </p>
                           <p className="text-sm text-foreground truncate">
-                            <span className="text-muted-foreground">A:</span> {trip.destinationAddress}
+                            <span className="text-muted-foreground">A:</span>{" "}
+                            {trip.destinationPending
+                              ? "Destino pendiente"
+                              : trip.destinationAddress ?? "Sin destino"}
                           </p>
                         </div>
                         <div className="text-right space-y-1 ml-4">
                           <p className="text-sm font-mono font-medium text-foreground">
-                            ${trip.estimatedPrice.toLocaleString('es-CO')}
+                            {trip.destinationPending || trip.estimatedPrice == null
+                              ? "Por definir"
+                              : `$${trip.estimatedPrice.toLocaleString("es-CO")}`}
                           </p>
                           <p className="text-xs text-muted-foreground">
                             {format(new Date(trip.createdAt), 'dd MMM, HH:mm', { locale: es })}

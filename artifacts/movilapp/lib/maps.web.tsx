@@ -6,6 +6,7 @@ import React, { forwardRef, useImperativeHandle } from 'react';
 import { View, Text, StyleSheet } from 'react-native';
 
 export const PROVIDER_DEFAULT = null;
+export const PROVIDER_GOOGLE = 'google';
 
 export type Region = {
   latitude: number;

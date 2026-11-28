@@ -58,7 +58,6 @@ export interface User {
   currentLng?: number | null;
   rating: number;
   ratingCount: number;
-  completedTrips?: number;
   createdAt: string;
 }
 
@@ -146,7 +145,9 @@ export type TripPaymentMethod = typeof TripPaymentMethod[keyof typeof TripPaymen
 
 export const TripPaymentMethod = {
   cash: 'cash',
-  card: 'card',
+  nequi: 'nequi',
+  daviplata: 'daviplata',
+  breve: 'breve',
 } as const;
 
 /**
@@ -179,7 +180,9 @@ export interface Trip {
   /** @nullable */
   destinationAddress?: string | null;
   destinationPending?: boolean;
+  stops: { lat: number; lng: number; address: string }[];
   vehicleType: string;
+  /** @nullable */
   estimatedPrice?: number | null;
   /** @nullable */
   minimumFare?: number | null;
@@ -190,12 +193,16 @@ export interface Trip {
   /** @nullable */
   finalPrice?: number | null;
   /** @nullable */
+  actualPrice?: number | null;
+  /** @nullable */
   distanceKm?: number | null;
   paymentMethod: TripPaymentMethod;
   /** @nullable */
   cancelReason?: string | null;
   /** @nullable */
   startedAt?: string | null;
+  /** @nullable */
+  driverAcceptedAt?: string | null;
   /** @nullable */
   completedAt?: string | null;
   /** @nullable */
@@ -221,17 +228,23 @@ export type TripInputPaymentMethod = typeof TripInputPaymentMethod[keyof typeof 
 
 export const TripInputPaymentMethod = {
   cash: 'cash',
-  card: 'card',
+  nequi: 'nequi',
+  daviplata: 'daviplata',
+  breve: 'breve',
 } as const;
 
 export interface TripInput {
   originLat: number;
   originLng: number;
   originAddress: string;
+  /** @nullable */
   destinationLat?: number | null;
+  /** @nullable */
   destinationLng?: number | null;
+  /** @nullable */
   destinationAddress?: string | null;
   destinationPending?: boolean;
+  stops?: { lat: number; lng: number; address: string }[];
   vehicleType: TripInputVehicleType;
   paymentMethod: TripInputPaymentMethod;
   estimatedPrice?: number;
@@ -257,19 +270,33 @@ export interface TripStatusUpdate {
   finalPrice?: number | null;
 }
 
+export type MessageAttachmentsItem = {
+  name: string;
+  mimeType: string;
+  size: number;
+  url: string;
+};
+
 export interface Message {
   id: number;
   tripId: number;
   senderId: number;
   content: string;
-  attachments?: { name: string; mimeType: string; size: number; url: string }[];
   senderName?: string;
   createdAt: string;
+  attachments?: MessageAttachmentsItem[];
 }
 
+export type MessageInputAttachmentsItem = {
+  name: string;
+  mimeType: string;
+  size: number;
+  data: string;
+};
+
 export interface MessageInput {
-  content: string;
-  attachments?: { name: string; mimeType: string; size: number; data: string }[];
+  content?: string;
+  attachments?: MessageInputAttachmentsItem[];
 }
 
 export interface Rating {

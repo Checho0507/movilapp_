@@ -1,0 +1,6 @@
+BEGIN;
+
+ALTER TABLE trips
+  ADD COLUMN IF NOT EXISTS stops jsonb NOT NULL DEFAULT '[]'::jsonb;
+
+COMMIT;
